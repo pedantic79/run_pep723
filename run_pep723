@@ -94,6 +94,16 @@ if [ "$with_verbose_uv" = true ]; then
   fi
 fi
 
+# Resolve the PYTHONPATH for the uv environment to ensure static analysis
+# tools (like ty, ruff, mypy, etc.) can discover dependencies installed
+# in ephemeral overlay directories that they wouldn't normally find
+# since they don't execute Python's .pth path-configuration files.
+if [ "$with_verbose_uv" = true ]; then
+  echo "Resolving python paths..."
+fi
+uv_sys_path=$(uv run -q --isolated ${with_requirements_args[@]+"${with_requirements_args[@]}"} ${with_args[@]+"${with_args[@]}"} python -c "import os, sys; print(os.pathsep.join(p for p in sys.path if p))")
+export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$uv_sys_path"
+
 # Run uv run --isolated --with-requirements <file1> ... --with <toola> ... <tool> [args...]
 if [ "$with_verbose_uv" = true ]; then
   echo "Running: uv run --isolated ${with_requirements_args[*]:-} ${with_args[*]:-} $tool ${tool_args[*]:-}"
