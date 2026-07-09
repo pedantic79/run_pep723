@@ -1,0 +1,92 @@
+# /// script
+# dependencies = [
+#   "pytest",
+# ]
+# ///
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+from typing import List, Optional
+import pytest
+
+SCRIPT_PATH: Path = Path(__file__).parent / "run_pep723"
+
+def run_script(args: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
+    res: subprocess.CompletedProcess[str] = subprocess.run(
+        ["bash", str(SCRIPT_PATH)] + args,
+        cwd=cwd,
+        capture_output=True,
+        text=True
+    )
+    return res
+
+def test_help() -> None:
+    res: subprocess.CompletedProcess[str] = run_script(["-h"])
+    assert res.returncode == 0
+    assert "Usage:" in res.stdout
+    assert "--with" in res.stdout
+
+def test_run_simple_command() -> None:
+    res: subprocess.CompletedProcess[str] = run_script(["python", "-c", "print('hello')"])
+    assert res.returncode == 0
+    assert res.stdout.strip() == "hello"
+
+def test_run_pep723_script() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create a script with pep723 metadata requiring 'rich'
+        script: Path = tmp_path / "dummy.py"
+        script.write_text(
+            "# /// script\n"
+            "# dependencies = ['rich']\n"
+            "# ///\n"
+            "import rich\n"
+            "print('loaded rich')\n"
+        )
+        
+        # Run run_pep723 inside that directory pointing to the script
+        # Since it runs in tmpdir, it will scan for pep723 files in tmpdir.
+        res: subprocess.CompletedProcess[str] = run_script(["python", "dummy.py"], cwd=tmp_path)
+        assert res.returncode == 0
+        assert "loaded rich" in res.stdout
+        
+        # Verify no local .venv was created
+        assert not (tmp_path / ".venv").exists()
+
+def test_run_in_pyproject_dir() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create pyproject.toml
+        (tmp_path / "pyproject.toml").write_text("[project]\nname = 'test'\nversion = '0.1.0'\n")
+        
+        res: subprocess.CompletedProcess[str] = run_script(["python", "-c", "print('inside project')"], cwd=tmp_path)
+        assert res.returncode == 0
+        assert "inside project" in res.stdout
+
+def test_run_does_not_mutate_existing_venv() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create an empty .venv folder
+        venv_dir: Path = tmp_path / ".venv"
+        venv_dir.mkdir()
+        
+        # Create a script with pep723 metadata requiring 'rich'
+        script: Path = tmp_path / "dummy.py"
+        script.write_text(
+            "# /// script\n"
+            "# dependencies = ['rich']\n"
+            "# ///\n"
+            "import rich\n"
+            "print('loaded rich')\n"
+        )
+        
+        res: subprocess.CompletedProcess[str] = run_script(["dummy.py"], cwd=tmp_path)
+        assert res.returncode == 0
+        assert "loaded rich" in res.stdout
+        
+        # Verify .venv is still empty (no bin, lib, etc. created by us)
+        # Note: a normal venv would have bin/lib directories.
+        # Since we only created a blank directory, it should remain empty.
+        contents: List[Path] = list(venv_dir.iterdir())
+        assert len(contents) == 0
