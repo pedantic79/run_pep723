@@ -52,6 +52,7 @@ A wrapper script to execute tools or Python scripts within a virtual environment
 
 Options:
   -h, --help              Show this help message and exit
+  -R, --recursive         Scan subdirectories recursively (ignores standard directories like .git, .venv, etc.)
   -s, --scan <path>       Specify files or directories to scan (can be specified multiple times)
   --no-scan               Disable automatic scanning entirely
   --with <tool>           Install and run the specified tool (can be specified multiple times)
@@ -79,6 +80,7 @@ tool_args=()
 with_verbose_uv=false
 scan_paths=()
 no_scan=false
+recursive=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -97,6 +99,10 @@ while [[ $# -gt 0 ]]; do
       fi
       with_args+=("--with" "$2")
       shift 2
+      ;;
+    -R|--recursive)
+      recursive=true
+      shift
       ;;
     -s|--scan)
       if [[ -z "${2:-}" ]]; then
@@ -154,11 +160,33 @@ if [[ "$no_scan" = false ]]; then
     if [[ -f "$target" ]]; then
       candidate_files+=("$target")
     elif [[ -d "$target" ]]; then
-      for f in "$target"/*.py; do
-        if [[ -f "$f" ]]; then
-          candidate_files+=("$f")
-        fi
-      done
+      if [[ "$recursive" = true ]]; then
+        # Exclude standard directories like .git, .venv, etc. to avoid slow performance
+        # Using find with -print0 and read -d "" ensures safety with file names containing spaces
+        while IFS= read -r -d '' f; do
+          if [[ -f "$f" ]]; then
+            candidate_files+=("$f")
+          fi
+        done < <(find "$target" \
+          -type d \( \
+            -name .git -o \
+            -name .venv -o \
+            -name .tox -o \
+            -name .mypy_cache -o \
+            -name .ruff_cache -o \
+            -name .pytest_cache -o \
+            -name __pycache__ -o \
+            -name build -o \
+            -name dist \
+          \) -prune -o \
+          -type f -name "*.py" -print0 2>/dev/null)
+      else
+        for f in "$target"/*.py; do
+          if [[ -f "$f" ]]; then
+            candidate_files+=("$f")
+          fi
+        done
+      fi
     else
       echo "Warning: Scan path '$target' does not exist." >&2
     fi

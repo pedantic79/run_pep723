@@ -8,6 +8,7 @@ It automatically detects Python scripts in the current directory containing [PEP
 
 - **[PEP 723](https://peps.python.org/pep-0723/) Inline Metadata Support**: Automatically scans all `.py` files in the current working directory (or specific paths if `--scan` is used), extracts dependencies from any files using PEP 723 format (supporting optional leading/trailing whitespace around delimiters like `# /// script` as permitted by the specification), and registers them as requirement inputs.
 - **Custom Scan Paths**: Scan custom target files or directories using `--scan <path>` or `-s <path>`.
+- **Recursive Scanning**: Scan subdirectories recursively for PEP 723 metadata when `--recursive` or `-R` is passed, automatically ignoring standard directories (e.g., `.git`, `.venv`, `.tox`, etc.) to prevent performance degradation.
 - **Disable Scanning entirely**: Suppress all automatic scanning with `--no-scan` when running simple commands that require no local dependencies.
 - **No Local `.venv` Clutter**: Runs commands in an isolated environment managed directly inside `uv`'s central cache. No `.venv` directory is created, modified, or deleted in your workspace.
 - **Unified Dependency Context**: Merges dependencies from *all* scanned PEP 723 scripts so that analysis tools (like `pytest`, `ruff`, or `mypy`) can execute in a single, comprehensive environment.
@@ -29,6 +30,7 @@ run_pep723 [options] <script_or_tool> [args...]
 ### Options
 
 - `-h, --help`: Show the help message and exit.
+- `-R, --recursive`: Scan subdirectories recursively (ignores standard directories like `.git`, `.venv`, etc.).
 - `-s, --scan <path>`: Specify files or directories to scan (can be specified multiple times).
 - `--no-scan`: Disable automatic scanning entirely.
 - `--with <tool>`: Install and run the specified tool (can be specified multiple times).

@@ -288,3 +288,76 @@ def test_scan_multiple_paths() -> None:
         )
         assert res.returncode == 0
         assert "loaded both" in res.stdout
+
+
+def test_recursive_scanning() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        sub: Path = tmp_path / "subdir"
+        sub.mkdir()
+        nested: Path = sub / "nested"
+        nested.mkdir()
+
+        # Create a nested script with pep723 metadata requiring 'rich'
+        (nested / "dummy.py").write_text(
+            "# /// script\n# dependencies = ['rich']\n# ///\n"
+        )
+
+        runner: Path = tmp_path / "runner.py"
+        runner.write_text("import rich\nprint('loaded rich recursively')\n")
+
+        # Run without recursive flag (should fail because nested is not scanned)
+        res_fail: subprocess.CompletedProcess[str] = run_script(
+            ["python", "runner.py"], cwd=tmp_path
+        )
+        assert res_fail.returncode != 0
+        assert (
+            "ModuleNotFoundError" in res_fail.stderr or "ImportError" in res_fail.stderr
+        )
+
+        # Run with --recursive flag (should succeed)
+        res_success1: subprocess.CompletedProcess[str] = run_script(
+            ["--recursive", "python", "runner.py"], cwd=tmp_path
+        )
+        assert res_success1.returncode == 0
+        assert "loaded rich recursively" in res_success1.stdout
+
+        # Run with -R flag (should succeed)
+        res_success2: subprocess.CompletedProcess[str] = run_script(
+            ["-R", "python", "runner.py"], cwd=tmp_path
+        )
+        assert res_success2.returncode == 0
+        assert "loaded rich recursively" in res_success2.stdout
+
+
+def test_recursive_scanning_excludes_ignored_directories() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+
+        # Create ignored directories and put PEP 723 files there
+        for ignored_name in [
+            ".git",
+            ".venv",
+            ".tox",
+            ".mypy_cache",
+            ".ruff_cache",
+            ".pytest_cache",
+            "__pycache__",
+            "build",
+            "dist",
+        ]:
+            ignored_dir: Path = tmp_path / ignored_name
+            ignored_dir.mkdir(exist_ok=True)
+            (ignored_dir / "dummy.py").write_text(
+                "# /// script\n# dependencies = ['rich']\n# ///\n"
+            )
+
+        runner: Path = tmp_path / "runner.py"
+        runner.write_text("import rich\nprint('loaded rich from ignored')\n")
+
+        # Run with recursive flag (should fail because ignored directories are pruned/ignored)
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["--recursive", "python", "runner.py"], cwd=tmp_path
+        )
+        assert res.returncode != 0
+        assert "ModuleNotFoundError" in res.stderr or "ImportError" in res.stderr
