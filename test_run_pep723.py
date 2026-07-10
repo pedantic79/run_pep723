@@ -192,3 +192,99 @@ def test_get_absolute_path_normalization() -> None:
         assert len(lines) == 3
         assert lines[0] == lines[1] == lines[2]
         assert Path(lines[0]) == dummy_file
+
+
+def test_no_scan() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        script: Path = tmp_path / "dummy.py"
+        script.write_text(
+            "# /// script\n"
+            "# dependencies = ['rich']\n"
+            "# ///\n"
+            "import rich\n"
+            "print('loaded rich')\n"
+        )
+
+        # Run with --no-scan (should fail since 'rich' is not installed without scanning)
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["--no-scan", "python", "dummy.py"], cwd=tmp_path
+        )
+        assert res.returncode != 0
+        assert "ModuleNotFoundError" in res.stderr or "ImportError" in res.stderr
+
+
+def test_scan_specific_file() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        (tmp_path / "dummy1.py").write_text(
+            "# /// script\n# dependencies = ['rich']\n# ///\nimport rich\n"
+        )
+        (tmp_path / "dummy2.py").write_text(
+            "# /// script\n# dependencies = ['requests']\n# ///\nimport requests\n"
+        )
+        runner: Path = tmp_path / "runner.py"
+        runner.write_text(
+            "import rich\n"
+            "print('loaded rich')\n"
+            "import requests\n"
+            "print('loaded requests')\n"
+        )
+
+        # Run scanning only dummy1.py: rich should be loaded, requests should fail
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["--scan", "dummy1.py", "python", "runner.py"], cwd=tmp_path
+        )
+        assert "loaded rich" in res.stdout
+        assert "ModuleNotFoundError" in res.stderr or "ImportError" in res.stderr
+        assert res.returncode != 0
+
+
+def test_scan_specific_dir() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        sub: Path = tmp_path / "subdir"
+        sub.mkdir()
+        (sub / "dummy.py").write_text(
+            "# /// script\n# dependencies = ['rich']\n# ///\n"
+        )
+        runner: Path = tmp_path / "runner.py"
+        runner.write_text("import rich\nprint('loaded rich')\n")
+
+        # Run with --scan subdir (should succeed)
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["--scan", "subdir", "python", "runner.py"], cwd=tmp_path
+        )
+        assert res.returncode == 0
+        assert "loaded rich" in res.stdout
+
+        # Run without --scan subdir (should fail because subdir is not scanned by default)
+        res_fail: subprocess.CompletedProcess[str] = run_script(
+            ["python", "runner.py"], cwd=tmp_path
+        )
+        assert res_fail.returncode != 0
+        assert (
+            "ModuleNotFoundError" in res_fail.stderr or "ImportError" in res_fail.stderr
+        )
+
+
+def test_scan_multiple_paths() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        sub: Path = tmp_path / "subdir"
+        sub.mkdir()
+        (tmp_path / "dummy1.py").write_text(
+            "# /// script\n# dependencies = ['rich']\n# ///\n"
+        )
+        (sub / "dummy2.py").write_text(
+            "# /// script\n# dependencies = ['requests']\n# ///\n"
+        )
+        runner: Path = tmp_path / "runner.py"
+        runner.write_text("import rich\nimport requests\nprint('loaded both')\n")
+
+        # Run with multiple --scan options
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["-s", "dummy1.py", "-s", "subdir", "python", "runner.py"], cwd=tmp_path
+        )
+        assert res.returncode == 0
+        assert "loaded both" in res.stdout

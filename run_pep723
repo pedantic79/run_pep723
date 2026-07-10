@@ -52,11 +52,14 @@ A wrapper script to execute tools or Python scripts within a virtual environment
 
 Options:
   -h, --help              Show this help message and exit
+  -s, --scan <path>       Specify files or directories to scan (can be specified multiple times)
+  --no-scan               Disable automatic scanning entirely
   --with <tool>           Install and run the specified tool (can be specified multiple times)
   --with-verbose-uv       Show verbose output from uv commands and the script
 
 Behavior:
-  1. Scans all Python (.py) scripts in the current directory for PEP 723 metadata.
+  1. Scans Python (.py) scripts for PEP 723 metadata (in the current directory by default,
+     or custom paths if --scan is specified). Disables scanning if --no-scan is specified.
   2. Executes the specified <script_or_tool> with the provided arguments using 'uv run --isolated'.
      If any PEP 723 metadata scripts are found, their dependencies are automatically included
      via the --with-requirements flag.
@@ -74,6 +77,8 @@ with_args=()
 tool=""
 tool_args=()
 with_verbose_uv=false
+scan_paths=()
+no_scan=false
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -93,6 +98,18 @@ while [[ $# -gt 0 ]]; do
       with_args+=("--with" "$2")
       shift 2
       ;;
+    -s|--scan)
+      if [[ -z "${2:-}" ]]; then
+        echo "Error: --scan option requires an argument" >&2
+        exit 1
+      fi
+      scan_paths+=("$2")
+      shift 2
+      ;;
+    --no-scan)
+      no_scan=true
+      shift
+      ;;
     *)
       tool="$1"
       shift
@@ -108,7 +125,7 @@ if [[ -z "$tool" ]]; then
   exit 1
 fi
 
-# Find all Python scripts in the current directory containing PEP 723 metadata,
+# Find all Python scripts in the specified scan paths containing PEP 723 metadata,
 # and build the list of --with-requirements flags.
 with_requirements_args=()
 found_files=()
@@ -122,11 +139,34 @@ cleanup() {
 }
 trap cleanup EXIT
 
-count=0
-for file in *.py; do
-  if [[ ! -e "$file" ]]; then
-    continue
+candidate_files=()
+if [[ "$no_scan" = false ]]; then
+  targets=()
+  if [[ ${#scan_paths[@]} -gt 0 ]]; then
+    for p in "${scan_paths[@]}"; do
+      targets+=("$p")
+    done
+  else
+    targets+=(".")
   fi
+
+  for target in "${targets[@]}"; do
+    if [[ -f "$target" ]]; then
+      candidate_files+=("$target")
+    elif [[ -d "$target" ]]; then
+      for f in "$target"/*.py; do
+        if [[ -f "$f" ]]; then
+          candidate_files+=("$f")
+        fi
+      done
+    else
+      echo "Warning: Scan path '$target' does not exist." >&2
+    fi
+  done
+fi
+
+count=0
+for file in ${candidate_files[@]+"${candidate_files[@]}"}; do
   abs_file=$(get_absolute_path "$file")
   if array_contains "$abs_file" "${processed_files[@]+"${processed_files[@]}"}"; then
     continue
@@ -158,14 +198,16 @@ for file in *.py; do
   fi
 done
 
-if [ "$with_verbose_uv" = true ]; then
-  if [[ ${#found_files[@]} -gt 0 ]]; then
-    echo "Found Python scripts with PEP 723 metadata in the current directory:"
+if [[ "$with_verbose_uv" = true ]]; then
+  if [[ "$no_scan" = true ]]; then
+    echo "Scanning is disabled."
+  elif [[ ${#found_files[@]} -gt 0 ]]; then
+    echo "Found Python scripts with PEP 723 metadata:"
     for req in "${found_files[@]}"; do
       echo "  - $req"
     done
   else
-    echo "No Python scripts with PEP 723 metadata found in the current directory."
+    echo "No Python scripts with PEP 723 metadata found."
   fi
 fi
 
