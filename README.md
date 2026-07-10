@@ -15,7 +15,7 @@ It automatically detects Python scripts in the current directory containing [PEP
 
 ## Prerequisites
 
-- [uv](https://github.com/astral-sh/uv) (fast Python package installer and resolver) must be installed and available in your `PATH`.
+- [uv](https://github.com/astral-sh/uv) (fast Python package installer and resolver) must be installed and available in your `PATH`. A pre-flight check is run upon script execution, and the script exits with an error if `uv` is not present.
 
 ## Usage
 

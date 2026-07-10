@@ -5,6 +5,12 @@
 
 set -euo pipefail
 
+if ! command -v uv &> /dev/null; then
+  echo "Error: 'uv' is not installed or not in PATH." >&2
+  echo "Please install uv (https://github.com/astral-sh/uv) and try again." >&2
+  exit 1
+fi
+
 # Define show_help function
 show_help() {
   cat << EOF

@@ -12,14 +12,15 @@ import pytest
 
 SCRIPT_PATH: Path = Path(__file__).parent / "run_pep723"
 
-def run_script(args: List[str], cwd: Optional[Path] = None) -> subprocess.CompletedProcess[str]:
+
+def run_script(
+    args: List[str], cwd: Optional[Path] = None
+) -> subprocess.CompletedProcess[str]:
     res: subprocess.CompletedProcess[str] = subprocess.run(
-        ["bash", str(SCRIPT_PATH)] + args,
-        cwd=cwd,
-        capture_output=True,
-        text=True
+        ["bash", str(SCRIPT_PATH)] + args, cwd=cwd, capture_output=True, text=True
     )
     return res
+
 
 def test_help() -> None:
     res: subprocess.CompletedProcess[str] = run_script(["-h"])
@@ -27,10 +28,14 @@ def test_help() -> None:
     assert "Usage:" in res.stdout
     assert "--with" in res.stdout
 
+
 def test_run_simple_command() -> None:
-    res: subprocess.CompletedProcess[str] = run_script(["python", "-c", "print('hello')"])
+    res: subprocess.CompletedProcess[str] = run_script(
+        ["python", "-c", "print('hello')"]
+    )
     assert res.returncode == 0
     assert res.stdout.strip() == "hello"
+
 
 def test_run_pep723_script() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -44,25 +49,33 @@ def test_run_pep723_script() -> None:
             "import rich\n"
             "print('loaded rich')\n"
         )
-        
+
         # Run run_pep723 inside that directory pointing to the script
         # Since it runs in tmpdir, it will scan for pep723 files in tmpdir.
-        res: subprocess.CompletedProcess[str] = run_script(["python", "dummy.py"], cwd=tmp_path)
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["python", "dummy.py"], cwd=tmp_path
+        )
         assert res.returncode == 0
         assert "loaded rich" in res.stdout
-        
+
         # Verify no local .venv was created
         assert not (tmp_path / ".venv").exists()
+
 
 def test_run_in_pyproject_dir() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path: Path = Path(tmpdir)
         # Create pyproject.toml
-        (tmp_path / "pyproject.toml").write_text("[project]\nname = 'test'\nversion = '0.1.0'\n")
-        
-        res: subprocess.CompletedProcess[str] = run_script(["python", "-c", "print('inside project')"], cwd=tmp_path)
+        (tmp_path / "pyproject.toml").write_text(
+            "[project]\nname = 'test'\nversion = '0.1.0'\n"
+        )
+
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["python", "-c", "print('inside project')"], cwd=tmp_path
+        )
         assert res.returncode == 0
         assert "inside project" in res.stdout
+
 
 def test_run_does_not_mutate_existing_venv() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -70,7 +83,7 @@ def test_run_does_not_mutate_existing_venv() -> None:
         # Create an empty .venv folder
         venv_dir: Path = tmp_path / ".venv"
         venv_dir.mkdir()
-        
+
         # Create a script with pep723 metadata requiring 'rich'
         script: Path = tmp_path / "dummy.py"
         script.write_text(
@@ -80,13 +93,42 @@ def test_run_does_not_mutate_existing_venv() -> None:
             "import rich\n"
             "print('loaded rich')\n"
         )
-        
+
         res: subprocess.CompletedProcess[str] = run_script(["dummy.py"], cwd=tmp_path)
         assert res.returncode == 0
         assert "loaded rich" in res.stdout
-        
+
         # Verify .venv is still empty (no bin, lib, etc. created by us)
         # Note: a normal venv would have bin/lib directories.
         # Since we only created a blank directory, it should remain empty.
         contents: List[Path] = list(venv_dir.iterdir())
         assert len(contents) == 0
+
+
+def test_uv_not_in_path() -> None:
+    import shutil
+
+    uv_path: Optional[str] = shutil.which("uv")
+    assert uv_path is not None
+    uv_dir: str = os.path.dirname(uv_path)
+
+    # Construct a new PATH excluding the uv directory
+    current_path: str = os.environ.get("PATH", "")
+    paths: List[str] = current_path.split(os.pathsep)
+    new_paths: List[str] = [
+        p for p in paths if os.path.normpath(p) != os.path.normpath(uv_dir)
+    ]
+    new_path: str = os.pathsep.join(new_paths)
+
+    # Run the script with the modified PATH
+    env: dict[str, str] = os.environ.copy()
+    env["PATH"] = new_path
+
+    res: subprocess.CompletedProcess[str] = subprocess.run(
+        ["bash", str(SCRIPT_PATH), "python", "-c", "print('hello')"],
+        capture_output=True,
+        text=True,
+        env=env,
+    )
+    assert res.returncode == 1
+    assert "Error: 'uv' is not installed or not in PATH." in res.stderr
