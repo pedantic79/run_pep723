@@ -6,7 +6,7 @@ It automatically detects Python scripts in the current directory containing [PEP
 
 ## Features
 
-- **[PEP 723](https://peps.python.org/pep-0723/) Inline Metadata Support**: Automatically scans all `.py` files in the current working directory, extracts dependencies from any files using PEP 723 format (e.g., `# /// script`), and registers them as requirement inputs.
+- **[PEP 723](https://peps.python.org/pep-0723/) Inline Metadata Support**: Automatically scans all `.py` files in the current working directory, extracts dependencies from any files using PEP 723 format (supporting optional leading/trailing whitespace around delimiters like `# /// script` as permitted by the specification), and registers them as requirement inputs.
 - **No Local `.venv` Clutter**: Runs commands in an isolated environment managed directly inside `uv`'s central cache. No `.venv` directory is created, modified, or deleted in your workspace.
 - **Unified Dependency Context**: Merges dependencies from *all* local PEP 723 scripts so that analysis tools (like `pytest`, `ruff`, or `mypy`) can execute in a single, comprehensive environment.
 - **Custom Tool Execution**: Run any specific script or CLI tool within the environment, and optionally pre-install other tools using the `--with` flag (e.g., `ruff`, `black`).

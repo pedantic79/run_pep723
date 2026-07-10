@@ -62,6 +62,29 @@ def test_run_pep723_script() -> None:
         assert not (tmp_path / ".venv").exists()
 
 
+def test_run_pep723_script_with_whitespace() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create a script with pep723 metadata requiring 'rich' and having whitespace in the block header
+        script: Path = tmp_path / "dummy.py"
+        script.write_text(
+            "  #   ///   script  \n"
+            "# dependencies = ['rich']\n"
+            "# ///\n"
+            "import rich\n"
+            "print('loaded rich with whitespace')\n"
+        )
+
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["python", "dummy.py"], cwd=tmp_path
+        )
+        assert res.returncode == 0
+        assert "loaded rich with whitespace" in res.stdout
+
+        # Verify no local .venv was created
+        assert not (tmp_path / ".venv").exists()
+
+
 def test_run_in_pyproject_dir() -> None:
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path: Path = Path(tmpdir)

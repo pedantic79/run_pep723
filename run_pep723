@@ -78,22 +78,52 @@ fi
 # Find all Python scripts in the current directory containing PEP 723 metadata,
 # and build the list of --with-requirements flags.
 with_requirements_args=()
+found_files=()
+tmp_dir=""
+
+cleanup() {
+  if [[ -n "${tmp_dir:-}" && -d "$tmp_dir" ]]; then
+    rm -rf "$tmp_dir"
+  fi
+}
+trap cleanup EXIT
+
+count=0
 for file in *.py; do
   if [[ ! -e "$file" ]]; then
     continue
   fi
-  if grep -q '^# /// script' "$file"; then
-    with_requirements_args+=("--with-requirements" "$file")
+  if grep -q -E '^[[:space:]]*#[[:space:]]*///[[:space:]]*script[[:space:]]*$' "$file"; then
+    if [[ -z "$tmp_dir" ]]; then
+      tmp_dir=$(mktemp -d ./pep723_tmp_XXXXXX)
+    fi
+    count=$((count + 1))
+    normalized_file="$tmp_dir/req_$count.py"
+    awk '
+      /^[[:space:]]*#[[:space:]]*\/\/\/[[:space:]]*script[[:space:]]*$/ {
+        in_block = 1
+        print "# /// script"
+        next
+      }
+      in_block && /^[[:space:]]*#[[:space:]]*\/\/\/[[:space:]]*$/ {
+        print "# ///"
+        in_block = 0
+        next
+      }
+      in_block {
+        print
+      }
+    ' "$file" > "$normalized_file"
+    with_requirements_args+=("--with-requirements" "$normalized_file")
+    found_files+=("$file")
   fi
 done
 
 if [ "$with_verbose_uv" = true ]; then
-  if [[ ${#with_requirements_args[@]} -gt 0 ]]; then
+  if [[ ${#found_files[@]} -gt 0 ]]; then
     echo "Found Python scripts with PEP 723 metadata in the current directory:"
-    for req in "${with_requirements_args[@]}"; do
-      if [[ "$req" != "--with-requirements" ]]; then
-        echo "  - $req"
-      fi
+    for req in "${found_files[@]}"; do
+      echo "  - $req"
     done
   else
     echo "No Python scripts with PEP 723 metadata found in the current directory."
