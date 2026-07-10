@@ -425,3 +425,20 @@ def test_auto_scan_command_args() -> None:
         assert "Found Python scripts with PEP 723 metadata:" in res.stdout
         assert "arg_script.py" in res.stdout
         assert "loaded rich in arg" in res.stdout
+
+
+def test_no_pep723_files_in_directory() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create a python script with NO pep723 metadata
+        script: Path = tmp_path / "dummy.py"
+        script.write_text("print('no metadata')\n")
+
+        # Run run_pep723 inside that directory pointing to the script
+        # Since it runs in tmpdir, it will scan for pep723 files in tmpdir.
+        # It should succeed without any issues even though grep will return 1 (no files match).
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["python", "dummy.py"], cwd=tmp_path
+        )
+        assert res.returncode == 0
+        assert "no metadata" in res.stdout
