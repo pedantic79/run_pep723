@@ -191,6 +191,16 @@ if [[ "$no_scan" = false ]]; then
       echo "Warning: Scan path '$target' does not exist." >&2
     fi
   done
+
+  # Automatically scan target script and command arguments if they are Python files
+  if [[ -f "$tool" && "$tool" == *.py ]]; then
+    candidate_files+=("$tool")
+  fi
+  for arg in ${tool_args[@]+"${tool_args[@]}"}; do
+    if [[ -f "$arg" && "$arg" == *.py ]]; then
+      candidate_files+=("$arg")
+    fi
+  done
 fi
 
 count=0

@@ -361,3 +361,67 @@ def test_recursive_scanning_excludes_ignored_directories() -> None:
         )
         assert res.returncode != 0
         assert "ModuleNotFoundError" in res.stderr or "ImportError" in res.stderr
+
+
+def test_auto_scan_target_script() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create a target script that has pep723 metadata requiring 'rich'
+        script: Path = tmp_path / "dummy.py"
+        script.write_text(
+            "# /// script\n"
+            "# dependencies = ['rich']\n"
+            "# ///\n"
+            "import rich\n"
+            "print('loaded rich in target')\n"
+        )
+
+        # Run with --no-scan (should succeed but verbose output says scanning is disabled)
+        res_noscan: subprocess.CompletedProcess[str] = run_script(
+            ["--no-scan", "--with-verbose-uv", str(script)], cwd=tmp_path
+        )
+        assert res_noscan.returncode == 0
+        assert "Scanning is disabled." in res_noscan.stdout
+        assert "loaded rich in target" in res_noscan.stdout
+
+        # Run normally (should succeed and verbose output shows it scanned the target script)
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["--with-verbose-uv", str(script)], cwd=tmp_path
+        )
+        assert res.returncode == 0
+        assert "Found Python scripts with PEP 723 metadata:" in res.stdout
+        assert "dummy.py" in res.stdout
+        assert "loaded rich in target" in res.stdout
+
+
+def test_auto_scan_command_args() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir)
+        # Create a python script passed as argument with pep723 metadata requiring 'rich'
+        script: Path = tmp_path / "arg_script.py"
+        script.write_text(
+            "# /// script\n"
+            "# dependencies = ['rich']\n"
+            "# ///\n"
+            "import rich\n"
+            "print('loaded rich in arg')\n"
+        )
+
+        # Run python with arg_script.py as argument and --no-scan (should fail because python needs the dependency)
+        res_noscan: subprocess.CompletedProcess[str] = run_script(
+            ["--no-scan", "python", str(script)], cwd=tmp_path
+        )
+        assert res_noscan.returncode != 0
+        assert (
+            "ModuleNotFoundError" in res_noscan.stderr
+            or "ImportError" in res_noscan.stderr
+        )
+
+        # Run normally with --with-verbose-uv (should succeed because arg_script.py is auto-scanned, and show verbose info)
+        res: subprocess.CompletedProcess[str] = run_script(
+            ["--with-verbose-uv", "python", str(script)], cwd=tmp_path
+        )
+        assert res.returncode == 0
+        assert "Found Python scripts with PEP 723 metadata:" in res.stdout
+        assert "arg_script.py" in res.stdout
+        assert "loaded rich in arg" in res.stdout

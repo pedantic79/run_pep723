@@ -6,7 +6,7 @@ It automatically detects Python scripts in the current directory containing [PEP
 
 ## Features
 
-- **[PEP 723](https://peps.python.org/pep-0723/) Inline Metadata Support**: Automatically scans all `.py` files in the current working directory (or specific paths if `--scan` is used), extracts dependencies from any files using PEP 723 format (supporting optional leading/trailing whitespace around delimiters like `# /// script` as permitted by the specification), and registers them as requirement inputs.
+- **[PEP 723](https://peps.python.org/pep-0723/) Inline Metadata Support**: Automatically scans all `.py` files in the current working directory (or specific paths if `--scan` is used), as well as the target script being run and any Python scripts passed as command-line arguments. It extracts dependencies from any files using PEP 723 format (supporting optional leading/trailing whitespace around delimiters like `# /// script` as permitted by the specification) and registers them as requirement inputs.
 - **Custom Scan Paths**: Scan custom target files or directories using `--scan <path>` or `-s <path>`.
 - **Recursive Scanning**: Scan subdirectories recursively for PEP 723 metadata when `--recursive` or `-R` is passed, automatically ignoring standard directories (e.g., `.git`, `.venv`, `.tox`, etc.) to prevent performance degradation.
 - **Disable Scanning entirely**: Suppress all automatic scanning with `--no-scan` when running simple commands that require no local dependencies.
@@ -38,7 +38,7 @@ run_pep723 [options] <script_or_tool> [args...]
 
 ### Behavior
 
-1. **Dependency Scanning**: Locates matching `.py` scripts that declare inline PEP 723 metadata. By default, it scans the current working directory. If one or more `--scan` / `-s` options are specified, it scans only those paths instead. If `--no-scan` is set, scanning is skipped entirely.
+1. **Dependency Scanning**: Locates matching `.py` scripts that declare inline PEP 723 metadata. By default, it scans the current working directory. If one or more `--scan` / `-s` options are specified, it scans only those paths instead. If `--no-scan` is not set, it also automatically scans the target script being run (if it's a Python script) and any command-line arguments that are existing Python scripts. If `--no-scan` is set, scanning is skipped entirely.
 2. **Command Assembly**: Compiles a list of `--with-requirements <file>` arguments for each matching script found.
 3. **Execution**: Executes the specified script or tool using `uv run --isolated`, appending the compiled requirements and any `--with <tool>` choices.
 
