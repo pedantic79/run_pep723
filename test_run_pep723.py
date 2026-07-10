@@ -155,3 +155,40 @@ def test_uv_not_in_path() -> None:
     )
     assert res.returncode == 1
     assert "Error: 'uv' is not installed or not in PATH." in res.stderr
+
+
+def test_array_contains() -> None:
+    cmd: str = (
+        "source ./run_pep723 && "
+        "arr=('a' 'b' 'c') && "
+        "array_contains 'b' \"${arr[@]}\" && "
+        "! array_contains 'd' \"${arr[@]}\""
+    )
+    res: subprocess.CompletedProcess[str] = subprocess.run(
+        ["bash", "-c", cmd], capture_output=True, text=True
+    )
+    assert res.returncode == 0
+
+
+def test_get_absolute_path_normalization() -> None:
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp_path: Path = Path(tmpdir).resolve()
+        dummy_file: Path = tmp_path / "dummy.py"
+        dummy_file.write_text("print('hello')")
+
+        # Test that various relative/absolute notations resolve to the same path
+        cmd: str = (
+            f"source ./run_pep723 && "
+            f"cd {tmp_path} && "
+            f"get_absolute_path 'dummy.py' && "
+            f"get_absolute_path './dummy.py' && "
+            f"get_absolute_path '{tmp_path}/dummy.py'"
+        )
+        res: subprocess.CompletedProcess[str] = subprocess.run(
+            ["bash", "-c", cmd], capture_output=True, text=True
+        )
+        assert res.returncode == 0
+        lines: List[str] = res.stdout.strip().split("\n")
+        assert len(lines) == 3
+        assert lines[0] == lines[1] == lines[2]
+        assert Path(lines[0]) == dummy_file

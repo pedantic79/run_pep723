@@ -11,6 +11,38 @@ if ! command -v uv &> /dev/null; then
   exit 1
 fi
 
+# Check if an array contains a specific value (Bash 3.2 compatible)
+array_contains() {
+  local seeking="$1"
+  shift
+  local element
+  for element in "$@"; do
+    if [[ "$element" == "$seeking" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+# Resolve the absolute path of a file or directory (macOS/Linux/Bash 3.2 compatible)
+get_absolute_path() {
+  local target="$1"
+  if [[ -d "$target" ]]; then
+    (cd "$target" && pwd)
+  elif [[ -f "$target" ]]; then
+    local dir
+    dir=$(dirname "$target")
+    echo "$(cd "$dir" && pwd)/$(basename "$target")"
+  else
+    # Fallback if target doesn't exist yet or is not file/dir
+    if [[ "$target" = /* ]]; then
+      echo "$target"
+    else
+      echo "$PWD/$target"
+    fi
+  fi
+}
+
 # Define show_help function
 show_help() {
   cat << EOF
@@ -36,6 +68,7 @@ Examples:
 EOF
 }
 
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 # Parse arguments
 with_args=()
 tool=""
@@ -79,6 +112,7 @@ fi
 # and build the list of --with-requirements flags.
 with_requirements_args=()
 found_files=()
+processed_files=()
 tmp_dir=""
 
 cleanup() {
@@ -93,6 +127,11 @@ for file in *.py; do
   if [[ ! -e "$file" ]]; then
     continue
   fi
+  abs_file=$(get_absolute_path "$file")
+  if array_contains "$abs_file" "${processed_files[@]+"${processed_files[@]}"}"; then
+    continue
+  fi
+  processed_files+=("$abs_file")
   if grep -q -E '^[[:space:]]*#[[:space:]]*///[[:space:]]*script[[:space:]]*$' "$file"; then
     if [[ -z "$tmp_dir" ]]; then
       tmp_dir=$(mktemp -d ./pep723_tmp_XXXXXX)
@@ -146,4 +185,5 @@ if [ "$with_verbose_uv" = true ]; then
   uv run --isolated ${with_requirements_args[@]+"${with_requirements_args[@]}"} ${with_args[@]+"${with_args[@]}"} "$tool" ${tool_args[@]+"${tool_args[@]}"}
 else
   uv run -q --isolated ${with_requirements_args[@]+"${with_requirements_args[@]}"} ${with_args[@]+"${with_args[@]}"} "$tool" ${tool_args[@]+"${tool_args[@]}"}
+fi
 fi
