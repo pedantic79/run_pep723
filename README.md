@@ -1,26 +1,31 @@
 # `run_pep723`
 
-`run_pep723` is a wrapper script designed to run tools or execute Python scripts using [`uv`](https://github.com/astral-sh/uv)'s native isolated execution.
+`run_pep723` runs Python scripts and development tools in an isolated environment managed by [`uv`](https://docs.astral.sh/uv/). It scans PEP 723 inline script metadata, combines the declared dependencies, sources, and package indexes, and creates one temporary environment for the requested command.
 
-It automatically detects Python scripts in the current directory containing [PEP 723](https://peps.python.org/pep-0723/) metadata (inline script metadata), merges their declared dependencies, and passes them to `uv run` using the `--with-requirements` flag. This allows you to run scripts and development tools in a fully isolated, ephemeral environment without creating, maintaining, or cleaning up a local `.venv` directory.
+The executable is a standalone, extensionless Python script. It does not create or modify a project `.venv` and does not require companion files after installation.
+
+## Installation
+
+Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/), then copy the executable to a directory on `PATH`:
+
+```bash
+install -m 755 run_pep723 ~/.local/bin/run_pep723
+```
+
+The executable uses `#!/usr/bin/env -S`, as supported by current macOS and GNU/Linux environments. Its own Python 3.11+ runtime and small `tomli-w` dependency are managed by uv and may be downloaded on first use.
 
 ## Features
 
-- **[PEP 723](https://peps.python.org/pep-0723/) Inline Metadata Support**: Automatically scans all `.py` files in the current working directory (or specific paths if `--scan` is used), as well as the target script being run and any Python scripts passed as command-line arguments. It extracts dependencies from any files using PEP 723 format (supporting optional leading/trailing whitespace around delimiters like `# /// script` as permitted by the specification) and registers them as requirement inputs.
-- **Custom Scan Paths**: Scan custom target files or directories using `--scan <path>` or `-s <path>`.
-- **Recursive Scanning**: Scan subdirectories recursively for PEP 723 metadata when `--recursive` or `-R` is passed, automatically ignoring standard directories (e.g., `.git`, `.venv`, `.tox`, etc.) to prevent performance degradation.
-- **Batch Grep Performance Optimization**: Queries all Python files in target directories in a single batch using a pipeline of `find` and `xargs grep` instead of running `grep` in a loop once per file. This significantly improves scan times and minimizes system process overhead.
-- **Disable Scanning entirely**: Suppress all automatic scanning with `--no-scan` when running simple commands that require no local dependencies.
-- **No Local `.venv` Clutter**: Runs commands in an isolated environment managed directly inside `uv`'s central cache. No `.venv` directory is created, modified, or deleted in your workspace.
-- **Unified Dependency Context**: Merges dependencies from *all* scanned PEP 723 scripts so that analysis tools (like `pytest`, `ruff`, or `mypy`) can execute in a single, comprehensive environment.
-- **Requirements Deduplication**: Automatically deduplicates requirements files based on their absolute paths before processing, preventing duplicate dependencies and options being passed when scanning or targeting scripts multiple times.
-- **Custom Tool Execution**: Run any specific script or CLI tool within the environment, and optionally pre-install other tools using the `--with` flag (e.g., `ruff`, `black`).
-- **Workspace Friendly**: Safe to run anywhere, including inside folders with existing `pyproject.toml` or `.venv` configurations, without interfering with local setups.
-- **Quiet Execution by Default**: Suppresses diagnostic logs and `uv` setup/progress output so that only the output of the executed script or tool is displayed on success. Use `--with-verbose-uv` to force verbose output.
-
-## Prerequisites
-
-- [uv](https://github.com/astral-sh/uv) (fast Python package installer and resolver) must be installed and available in your `PATH`. A pre-flight check is run upon script execution, and the script exits with an error if `uv` is not present.
+- Scans top-level `.py` files in the working directory by default.
+- Supports explicit scan files and directories with `--scan` / `-s`.
+- Supports deterministic recursive scanning with `--recursive` / `-R`.
+- Automatically includes an executed Python script and existing `.py` command arguments.
+- Merges PEP 723 dependencies, `[tool.uv.sources]`, and `[[tool.uv.index]]` entries.
+- Resolves relative local sources and indexes from the script that declares them.
+- Uses the executed script's `requires-python` constraint when selecting Python.
+- Exposes installed dependency paths to static tools that do not process `.pth` files.
+- Uses system temporary storage and works from a read-only working directory.
+- Leaves existing projects and virtual environments untouched.
 
 ## Usage
 
@@ -28,60 +33,72 @@ It automatically detects Python scripts in the current directory containing [PEP
 run_pep723 [options] <script_or_tool> [args...]
 ```
 
-### Options
+Options must appear before the command:
 
-- `-h, --help`: Show the help message and exit.
-- `-R, --recursive`: Scan subdirectories recursively (ignores standard directories like `.git`, `.venv`, etc.).
-- `-s, --scan <path>`: Specify files or directories to scan (can be specified multiple times).
-- `--no-scan`: Disable automatic scanning entirely.
-- `--with <tool>`: Install and run the specified tool (can be specified multiple times).
-- `--with-verbose-uv`: Show verbose output from `uv` commands and the wrapper script.
+- `-h, --help`: Show help and exit.
+- `-R, --recursive`: Recursively scan directories, excluding common cache and build directories.
+- `-s, --scan <path>`: Scan a specific file or directory; repeat to add paths.
+- `--no-scan`: Disable wrapper-managed metadata scanning.
+- `--with <package>`: Add a package or tool to the environment; repeat as needed.
+- `--with-verbose-uv`: Show wrapper diagnostics and normal uv output.
 
-### Behavior
+## Metadata behavior
 
-1. **Dependency Scanning**: Locates matching `.py` scripts that declare inline PEP 723 metadata. By default, it scans the current working directory. If one or more `--scan` / `-s` options are specified, it scans only those paths instead. If `--no-scan` is not set, it also automatically scans the target script being run (if it's a Python script) and any command-line arguments that are existing Python scripts. If `--no-scan` is set, scanning is skipped entirely.
-2. **Command Assembly**: Compiles a list of `--with-requirements <file>` arguments for each matching script found.
-3. **Execution**: Executes the specified script or tool using `uv run --isolated`, appending the compiled requirements and any `--with <tool>` choices.
+Every discovered PEP 723 script contributes its dependencies, uv sources, and uv indexes. Duplicate declarations are removed. Conflicting source definitions, conflicting same-name indexes, and multiple default indexes produce an error that names the declaring scripts.
+
+Only a script that `run_pep723` actually executes controls the environment's Python version. This includes a direct `.py` command and the script operand in invocations such as `python script.py`. Files found only through directory scanning can target other Python versions without preventing tools such as Ruff from analyzing them together.
+
+Relative `path` sources and local index URLs are resolved against the declaring script before the temporary project is created. Other `tool.uv` settings are not merged and produce a warning when encountered; unrelated tool namespaces are ignored.
+
+`--no-scan` delegates a direct script to native `uv run`, so that script's own inline metadata still works. With an explicit interpreter command, such as `run_pep723 --no-scan python script.py`, metadata scanning is fully disabled.
 
 ## Examples
 
-### Running a script with [PEP 723](https://peps.python.org/pep-0723/) metadata
-If you have a script `script.py` with inline metadata:
+Run a script with inline dependencies:
+
 ```python
 # /// script
 # requires-python = ">=3.11"
-# dependencies = [
-#     "requests",
-# ]
+# dependencies = ["requests"]
 # ///
 import requests
-print("Hello World!")
+
+print(requests.get("https://example.com").status_code)
 ```
-Run it like this:
+
 ```bash
-run_pep723 script.py arg1 arg2
+run_pep723 script.py
 ```
 
-### Running tools without installing them globally
-You can run tools like `ruff` or `black` on your files using the `--with` flag:
+Run a tool with dependencies collected from local scripts:
+
 ```bash
-run_pep723 --with ruff ruff check script.py
+run_pep723 --with ruff ruff check .
 ```
 
-Using multiple tools together:
+Scan selected locations:
+
 ```bash
-run_pep723 --with black --with ruff black --check script.py
+run_pep723 --scan scripts --scan tools/helper.py --with pytest pytest
 ```
 
-## Development and Testing
+Recursively scan the working directory:
 
-A command runner and automated test suite are provided to verify script behavior:
+```bash
+run_pep723 --recursive --with ty ty check
+```
 
-- **Run tests**: `just test` (executes the pytest suite in [test_run_pep723.py](test_run_pep723.py))
-- **Lint script**: `just lint` (runs `shellcheck` on `run_pep723`)
-- **Typecheck tests**: `just typecheck` (runs `ty check` on the tests)
-- **Run all**: `just`
+## Development
+
+The project uses [`just`](https://github.com/casey/just) for development commands:
+
+- `just test`: Run the pytest suite.
+- `just lint`: Run Ruff lint and formatting checks.
+- `just typecheck`: Run ty against the implementation and tests.
+- `just`: Run all checks.
+
+The test suite uses local wheel fixtures for dependency-resolution tests, keeping routine execution independent of third-party test packages such as Rich or Requests.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+This project is licensed under the MIT License. See [LICENSE](LICENSE).

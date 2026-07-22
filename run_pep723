@@ -1,270 +1,715 @@
-#!/bin/bash
-# run_pep723 - Run tools or Python scripts in a temporary uv virtual environment.
-# Copyright (c) 2026 Dan Nguyen
-# Licensed under the MIT License (see LICENSE file for details)
+#!/usr/bin/env -S uv run -q --script
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["tomli-w>=1,<2"]
+# ///
+"""Run tools or Python scripts in a merged, temporary PEP 723 environment."""
 
-set -euo pipefail
+from __future__ import annotations
 
-if ! command -v uv &> /dev/null; then
-  echo "Error: 'uv' is not installed or not in PATH." >&2
-  echo "Please install uv (https://github.com/astral-sh/uv) and try again." >&2
-  exit 1
-fi
+import os
+import re
+import shlex
+import signal
+import subprocess
+import sys
+import tempfile
+import tokenize
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, NoReturn
+from urllib.parse import urlsplit
 
-# Check if an array contains a specific value (Bash 3.2 compatible)
-array_contains() {
-  local seeking="$1"
-  shift
-  local element
-  for element in "$@"; do
-    if [[ "$element" == "$seeking" ]]; then
-      return 0
-    fi
-  done
-  return 1
+
+IGNORED_DIRECTORIES = {
+    ".git",
+    ".venv",
+    ".tox",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".pytest_cache",
+    "__pycache__",
+    "build",
+    "dist",
 }
+SCRIPT_START_RE = re.compile(r"^\s*#\s*///\s*script\s*$")
+SCRIPT_END_RE = re.compile(r"^\s*#\s*///\s*$")
+COMMENT_RE = re.compile(r"^\s*# ?(.*)$")
+PYTHON_COMMAND_RE = re.compile(r"^python(?:\d+(?:\.\d+)?)?$")
+INTERNAL_FLAG = "--_run-pep723-internal-launch"
+INTERNAL_ENV = "_RUN_PEP723_INTERNAL"
 
-# Resolve the absolute path of a file or directory (macOS/Linux/Bash 3.2 compatible)
-get_absolute_path() {
-  local target="$1"
-  if [[ -d "$target" ]]; then
-    (cd "$target" && pwd)
-  elif [[ -f "$target" ]]; then
-    local dir
-    dir=$(dirname "$target")
-    echo "$(cd "$dir" && pwd)/$(basename "$target")"
-  else
-    # Fallback if target doesn't exist yet or is not file/dir
-    if [[ "$target" = /* ]]; then
-      echo "$target"
-    else
-      echo "$PWD/$target"
-    fi
-  fi
-}
 
-# Define show_help function
-show_help() {
-  cat << EOF
-Usage: $(basename "$0") [options] <script_or_tool> [args...]
+class RunPep723Error(Exception):
+    """An expected, user-facing wrapper failure."""
 
-A wrapper script to execute tools or Python scripts within a virtual environment managed by uv.
+
+@dataclass(frozen=True)
+class Options:
+    with_packages: list[str]
+    scan_paths: list[str]
+    recursive: bool
+    no_scan: bool
+    verbose: bool
+    command: str
+    command_args: list[str]
+
+
+@dataclass(frozen=True)
+class Candidate:
+    path: Path
+    display_path: str
+
+
+@dataclass(frozen=True)
+class ScriptMetadata:
+    path: Path
+    display_path: str
+    dependencies: list[str]
+    requires_python: str | None
+    sources: dict[str, Any]
+    indexes: list[dict[str, Any]]
+    unsupported_uv_keys: tuple[str, ...]
+
+
+@dataclass
+class MergedMetadata:
+    dependencies: list[str] = field(default_factory=list)
+    requires_python: list[str] = field(default_factory=list)
+    sources: dict[str, Any] = field(default_factory=dict)
+    indexes: list[dict[str, Any]] = field(default_factory=list)
+
+
+def show_help() -> None:
+    name = Path(sys.argv[0]).name
+    print(
+        f"""Usage: {name} [options] <script_or_tool> [args...]
+
+A wrapper to execute tools or Python scripts in an isolated environment managed by uv.
 
 Options:
   -h, --help              Show this help message and exit
-  -R, --recursive         Scan subdirectories recursively (ignores standard directories like .git, .venv, etc.)
-  -s, --scan <path>       Specify files or directories to scan (can be specified multiple times)
+  -R, --recursive         Scan subdirectories recursively
+  -s, --scan <path>       Specify files or directories to scan (repeatable)
   --no-scan               Disable automatic scanning entirely
-  --with <tool>           Install and run the specified tool (can be specified multiple times)
-  --with-verbose-uv       Show verbose output from uv commands and the script
+  --with <tool>           Install the specified tool or package (repeatable)
+  --with-verbose-uv       Show uv and wrapper diagnostics
 
-Behavior:
-  1. Scans Python (.py) scripts for PEP 723 metadata (in the current directory by default,
-     or custom paths if --scan is specified). Disables scanning if --no-scan is specified.
-  2. Executes the specified <script_or_tool> with the provided arguments using 'uv run --isolated'.
-     If any PEP 723 metadata scripts are found, their dependencies are automatically included
-     via the --with-requirements flag.
+Scanning merges dependencies, sources, and indexes from PEP 723 Python scripts.
+Only a script that is actually executed contributes its requires-python constraint.
+"""
+    )
 
-Examples:
-  $(basename "$0") get_holidays.py 2026
-  $(basename "$0") --with ruff ruff check get_holidays.py
-  $(basename "$0") --with black --with ruff black --check get_holidays.py
-EOF
-}
 
-if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
-# Parse arguments
-with_args=()
-tool=""
-tool_args=()
-with_verbose_uv=false
-scan_paths=()
-no_scan=false
-recursive=false
+def parse_options(argv: list[str]) -> Options:
+    with_packages: list[str] = []
+    scan_paths: list[str] = []
+    recursive = False
+    no_scan = False
+    verbose = False
+    index = 0
 
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -h|--help)
-      show_help
-      exit 0
-      ;;
-    --with-verbose-uv)
-      with_verbose_uv=true
-      shift
-      ;;
-    --with)
-      if [[ -z "${2:-}" ]]; then
-        echo "Error: --with option requires an argument" >&2
-        exit 1
-      fi
-      with_args+=("--with" "$2")
-      shift 2
-      ;;
-    -R|--recursive)
-      recursive=true
-      shift
-      ;;
-    -s|--scan)
-      if [[ -z "${2:-}" ]]; then
-        echo "Error: --scan option requires an argument" >&2
-        exit 1
-      fi
-      scan_paths+=("$2")
-      shift 2
-      ;;
-    --no-scan)
-      no_scan=true
-      shift
-      ;;
-    *)
-      tool="$1"
-      shift
-      tool_args+=("$@")
-      break
-      ;;
-  esac
-done
+    while index < len(argv):
+        argument = argv[index]
+        if argument in {"-h", "--help"}:
+            show_help()
+            raise SystemExit(0)
+        if argument == "--with-verbose-uv":
+            verbose = True
+            index += 1
+            continue
+        if argument == "--with":
+            if index + 1 >= len(argv):
+                raise RunPep723Error("--with option requires an argument")
+            with_packages.append(argv[index + 1])
+            index += 2
+            continue
+        if argument in {"-R", "--recursive"}:
+            recursive = True
+            index += 1
+            continue
+        if argument in {"-s", "--scan"}:
+            if index + 1 >= len(argv):
+                raise RunPep723Error("--scan option requires an argument")
+            scan_paths.append(argv[index + 1])
+            index += 2
+            continue
+        if argument == "--no-scan":
+            no_scan = True
+            index += 1
+            continue
 
-if [[ -z "$tool" ]]; then
-  echo "Error: No script or tool specified." >&2
-  echo "Usage: $0 [--with tool]* <script_or_tool> [args...]" >&2
-  exit 1
-fi
+        return Options(
+            with_packages=with_packages,
+            scan_paths=scan_paths,
+            recursive=recursive,
+            no_scan=no_scan,
+            verbose=verbose,
+            command=argument,
+            command_args=argv[index + 1 :],
+        )
 
-# Find all Python scripts in the specified scan paths containing PEP 723 metadata,
-# and build the list of --with-requirements flags.
-with_requirements_args=()
-found_files=()
-processed_files=()
-tmp_dir=""
+    raise RunPep723Error("No script or tool specified.")
 
-cleanup() {
-  if [[ -n "${tmp_dir:-}" && -d "$tmp_dir" ]]; then
-    rm -rf "$tmp_dir"
-  fi
-}
-trap cleanup EXIT
 
-candidate_files=()
-if [[ "$no_scan" = false ]]; then
-  targets=()
-  if [[ ${#scan_paths[@]} -gt 0 ]]; then
-    for p in "${scan_paths[@]}"; do
-      targets+=("$p")
-    done
-  else
-    targets+=(".")
-  fi
+def canonical_file(path: Path) -> Path | None:
+    try:
+        if not path.is_file():
+            return None
+        return path.resolve(strict=True)
+    except OSError as error:
+        raise RunPep723Error(f"Could not inspect '{path}': {error}") from error
 
-  for target in "${targets[@]}"; do
-    if [[ -f "$target" ]]; then
-      candidate_files+=("$target")
-    elif [[ -d "$target" ]]; then
-      if [[ "$recursive" = true ]]; then
-        # Exclude standard directories like .git, .venv, etc. to avoid slow performance
-        # Using find with -print0 and read -d "" ensures safety with file names containing spaces
-        while IFS= read -r -d '' f; do
-          if [[ -f "$f" ]]; then
-            candidate_files+=("$f")
-          fi
-        done < <(find "$target" \
-          -type d \( \
-            -name .git -o \
-            -name .venv -o \
-            -name .tox -o \
-            -name .mypy_cache -o \
-            -name .ruff_cache -o \
-            -name .pytest_cache -o \
-            -name __pycache__ -o \
-            -name build -o \
-            -name dist \
-          \) -prune -o \
-          -type f -name "*.py" -print0 2>/dev/null | xargs -0 grep -l --null -E '^[[:space:]]*#[[:space:]]*///[[:space:]]*script[[:space:]]*$' 2>/dev/null || [ $? -eq 1 ])
-      else
-        # Using find with -maxdepth 1 to query all Python files in a single batch
-        while IFS= read -r -d '' f; do
-          if [[ -f "$f" ]]; then
-            candidate_files+=("$f")
-          fi
-        done < <(find "$target" -maxdepth 1 -type f -name "*.py" -print0 2>/dev/null | xargs -0 grep -l --null -E '^[[:space:]]*#[[:space:]]*///[[:space:]]*script[[:space:]]*$' 2>/dev/null || [ $? -eq 1 ])
-      fi
-    else
-      echo "Warning: Scan path '$target' does not exist." >&2
-    fi
-  done
 
-  # Automatically scan target script and command arguments if they are Python files
-  if [[ -f "$tool" && "$tool" == *.py ]]; then
-    candidate_files+=("$tool")
-  fi
-  for arg in ${tool_args[@]+"${tool_args[@]}"}; do
-    if [[ -f "$arg" && "$arg" == *.py ]]; then
-      candidate_files+=("$arg")
-    fi
-  done
-fi
+def discover_directory(path: Path, recursive: bool) -> list[Path]:
+    try:
+        if not recursive:
+            with os.scandir(path) as entries:
+                return sorted(
+                    (
+                        Path(entry.path)
+                        for entry in entries
+                        if entry.is_file() and entry.name.endswith(".py")
+                    ),
+                    key=lambda item: item.name,
+                )
 
-count=0
-for file in ${candidate_files[@]+"${candidate_files[@]}"}; do
-  abs_file=$(get_absolute_path "$file")
-  if array_contains "$abs_file" "${processed_files[@]+"${processed_files[@]}"}"; then
-    continue
-  fi
-  processed_files+=("$abs_file")
-  if grep -q -E '^[[:space:]]*#[[:space:]]*///[[:space:]]*script[[:space:]]*$' "$file"; then
-    if [[ -z "$tmp_dir" ]]; then
-      tmp_dir=$(mktemp -d ./pep723_tmp_XXXXXX)
-    fi
-    count=$((count + 1))
-    normalized_file="$tmp_dir/req_$count.py"
-    awk '
-      /^[[:space:]]*#[[:space:]]*\/\/\/[[:space:]]*script[[:space:]]*$/ {
-        in_block = 1
-        print "# /// script"
-        next
-      }
-      in_block && /^[[:space:]]*#[[:space:]]*\/\/\/[[:space:]]*$/ {
-        print "# ///"
-        in_block = 0
-        next
-      }
-      in_block {
-        print
-      }
-    ' "$file" > "$normalized_file"
-    with_requirements_args+=("--with-requirements" "$normalized_file")
-    found_files+=("$file")
-  fi
-done
+        discovered: list[Path] = []
 
-if [[ "$with_verbose_uv" = true ]]; then
-  if [[ "$no_scan" = true ]]; then
-    echo "Scanning is disabled."
-  elif [[ ${#found_files[@]} -gt 0 ]]; then
-    echo "Found Python scripts with PEP 723 metadata:"
-    for req in "${found_files[@]}"; do
-      echo "  - $req"
-    done
-  else
-    echo "No Python scripts with PEP 723 metadata found."
-  fi
-fi
+        def raise_walk_error(error: OSError) -> NoReturn:
+            raise error
 
-# Resolve the PYTHONPATH for the uv environment to ensure static analysis
-# tools (like ty, ruff, mypy, etc.) can discover dependencies installed
-# in ephemeral overlay directories that they wouldn't normally find
-# since they don't execute Python's .pth path-configuration files.
-if [ "$with_verbose_uv" = true ]; then
-  echo "Resolving python paths..."
-fi
-uv_sys_path=$(uv run -q --isolated ${with_requirements_args[@]+"${with_requirements_args[@]}"} ${with_args[@]+"${with_args[@]}"} python -c "import os, sys; print(os.pathsep.join(p for p in sys.path if p))")
-export PYTHONPATH="${PYTHONPATH:+$PYTHONPATH:}$uv_sys_path"
+        for root, directories, files in os.walk(path, onerror=raise_walk_error):
+            directories[:] = sorted(
+                name for name in directories if name not in IGNORED_DIRECTORIES
+            )
+            for filename in sorted(files):
+                if filename.endswith(".py"):
+                    discovered.append(Path(root, filename))
+        return discovered
+    except OSError as error:
+        raise RunPep723Error(f"Could not scan '{path}': {error}") from error
 
-# Run uv run --isolated --with-requirements <file1> ... --with <toola> ... <tool> [args...]
-if [ "$with_verbose_uv" = true ]; then
-  echo "Running: uv run --isolated ${with_requirements_args[*]:-} ${with_args[*]:-} $tool ${tool_args[*]:-}"
-  uv run --isolated ${with_requirements_args[@]+"${with_requirements_args[@]}"} ${with_args[@]+"${with_args[@]}"} "$tool" ${tool_args[@]+"${tool_args[@]}"}
-else
-  uv run -q --isolated ${with_requirements_args[@]+"${with_requirements_args[@]}"} ${with_args[@]+"${with_args[@]}"} "$tool" ${tool_args[@]+"${tool_args[@]}"}
-fi
-fi
+
+def python_script_operand(command_args: list[str]) -> Path | None:
+    """Return the script operand selected by a Python CLI invocation, if any."""
+    options_with_separate_values = {"-W", "-X", "--check-hash-based-pycs"}
+    index = 0
+    while index < len(command_args):
+        argument = command_args[index]
+        if argument == "--":
+            index += 1
+            if index >= len(command_args) or command_args[index] == "-":
+                return None
+            return Path(command_args[index])
+        if argument in {"-c", "-m"} or argument.startswith(("-c", "-m")):
+            return None
+        if argument in options_with_separate_values:
+            index += 2
+            continue
+        if argument.startswith(("-W", "-X", "--check-hash-based-pycs=")):
+            index += 1
+            continue
+        if argument == "-":
+            return None
+        if argument.startswith("-"):
+            index += 1
+            continue
+        return Path(argument)
+    return None
+
+
+def executed_script(options: Options) -> Path | None:
+    direct = canonical_file(Path(options.command))
+    if direct is not None and direct.suffix == ".py":
+        return direct
+
+    if PYTHON_COMMAND_RE.fullmatch(Path(options.command).name):
+        operand = python_script_operand(options.command_args)
+        if operand is not None and operand.suffix == ".py":
+            return canonical_file(operand)
+    return None
+
+
+def discover_candidates(options: Options) -> tuple[list[Candidate], Path | None]:
+    executed = executed_script(options)
+    candidates: list[Candidate] = []
+    seen: set[Path] = set()
+
+    def add(path: Path, display_path: str | None = None) -> None:
+        canonical = canonical_file(path)
+        if canonical is None or canonical in seen:
+            return
+        seen.add(canonical)
+        candidates.append(Candidate(canonical, display_path or str(path)))
+
+    if executed is not None:
+        add(executed, str(executed))
+
+    direct = canonical_file(Path(options.command))
+    if direct is not None and direct.suffix == ".py":
+        add(direct, options.command)
+    for argument in options.command_args:
+        path = Path(argument)
+        if path.suffix == ".py":
+            add(path, argument)
+
+    targets = options.scan_paths or ["."]
+    for target_text in targets:
+        target = Path(target_text)
+        try:
+            if target.is_file():
+                add(target, target_text)
+            elif target.is_dir():
+                for discovered in discover_directory(target, options.recursive):
+                    add(discovered, str(discovered))
+            else:
+                print(
+                    f"Warning: Scan path '{target_text}' does not exist.",
+                    file=sys.stderr,
+                )
+        except OSError as error:
+            raise RunPep723Error(
+                f"Could not inspect '{target_text}': {error}"
+            ) from error
+
+    return candidates, executed
+
+
+def extract_script_block(path: Path) -> str | None:
+    try:
+        with tokenize.open(path) as source:
+            lines = source.read().splitlines()
+    except (OSError, UnicodeError, SyntaxError) as error:
+        raise RunPep723Error(f"Could not read '{path}': {error}") from error
+
+    blocks: list[str] = []
+    index = 0
+    while index < len(lines):
+        if not SCRIPT_START_RE.fullmatch(lines[index]):
+            index += 1
+            continue
+
+        start_line = index + 1
+        payload: list[str] = []
+        index += 1
+        while index < len(lines) and not SCRIPT_END_RE.fullmatch(lines[index]):
+            if SCRIPT_START_RE.fullmatch(lines[index]):
+                raise RunPep723Error(
+                    f"Nested PEP 723 script block in '{path}' at line {index + 1}."
+                )
+            match = COMMENT_RE.fullmatch(lines[index])
+            if match is None:
+                raise RunPep723Error(
+                    f"PEP 723 content in '{path}' at line {index + 1} is not a comment."
+                )
+            payload.append(match.group(1))
+            index += 1
+
+        if index >= len(lines):
+            raise RunPep723Error(
+                f"Unterminated PEP 723 script block in '{path}' starting at line {start_line}."
+            )
+        blocks.append("\n".join(payload))
+        index += 1
+
+    if len(blocks) > 1:
+        raise RunPep723Error(f"Multiple PEP 723 script blocks found in '{path}'.")
+    return blocks[0] if blocks else None
+
+
+def normalize_source_value(value: Any, base_directory: Path) -> Any:
+    if isinstance(value, list):
+        return [normalize_source_value(item, base_directory) for item in value]
+    if not isinstance(value, dict):
+        return value
+
+    normalized: dict[str, Any] = {}
+    for key, item in value.items():
+        if key == "path" and isinstance(item, str):
+            source_path = Path(item).expanduser()
+            if not source_path.is_absolute():
+                source_path = base_directory / source_path
+            normalized[key] = str(source_path.resolve(strict=False))
+        else:
+            normalized[key] = normalize_source_value(item, base_directory)
+    return normalized
+
+
+def normalize_index(index: dict[str, Any], base_directory: Path) -> dict[str, Any]:
+    normalized = normalize_source_value(index, base_directory)
+    url = normalized.get("url")
+    if isinstance(url, str) and not urlsplit(url).scheme:
+        local_path = Path(url).expanduser()
+        if not local_path.is_absolute():
+            local_path = base_directory / local_path
+        normalized["url"] = local_path.resolve(strict=False).as_uri()
+    return normalized
+
+
+def parse_script_metadata(candidate: Candidate) -> ScriptMetadata | None:
+    import tomllib
+
+    block = extract_script_block(candidate.path)
+    if block is None:
+        return None
+    try:
+        metadata = tomllib.loads(block)
+    except tomllib.TOMLDecodeError as error:
+        raise RunPep723Error(
+            f"Invalid PEP 723 metadata in '{candidate.path}': {error}"
+        ) from error
+
+    dependencies = metadata.get("dependencies")
+    if not isinstance(dependencies, list) or not all(
+        isinstance(item, str) for item in dependencies
+    ):
+        raise RunPep723Error(
+            f"PEP 723 metadata in '{candidate.path}' must contain a string-list 'dependencies'."
+        )
+    requires_python = metadata.get("requires-python")
+    if requires_python is not None and not isinstance(requires_python, str):
+        raise RunPep723Error(
+            f"'requires-python' in '{candidate.path}' must be a string."
+        )
+
+    tool = metadata.get("tool", {})
+    if not isinstance(tool, dict):
+        raise RunPep723Error(f"'tool' metadata in '{candidate.path}' must be a table.")
+    uv = tool.get("uv", {})
+    if not isinstance(uv, dict):
+        raise RunPep723Error(
+            f"'tool.uv' metadata in '{candidate.path}' must be a table."
+        )
+
+    raw_sources = uv.get("sources", {})
+    if not isinstance(raw_sources, dict):
+        raise RunPep723Error(
+            f"'tool.uv.sources' in '{candidate.path}' must be a table."
+        )
+    sources = {
+        name: normalize_source_value(value, candidate.path.parent)
+        for name, value in raw_sources.items()
+    }
+
+    raw_indexes = uv.get("index", [])
+    if not isinstance(raw_indexes, list) or not all(
+        isinstance(item, dict) for item in raw_indexes
+    ):
+        raise RunPep723Error(
+            f"'tool.uv.index' in '{candidate.path}' must be an array of tables."
+        )
+    indexes = [normalize_index(item, candidate.path.parent) for item in raw_indexes]
+    unsupported = tuple(
+        sorted(
+            key
+            for key in uv
+            if isinstance(key, str) and key not in {"sources", "index"}
+        )
+    )
+
+    return ScriptMetadata(
+        path=candidate.path,
+        display_path=candidate.display_path,
+        dependencies=dependencies,
+        requires_python=requires_python,
+        sources=sources,
+        indexes=indexes,
+        unsupported_uv_keys=unsupported,
+    )
+
+
+def merge_metadata(
+    records: list[ScriptMetadata], executed: Path | None
+) -> MergedMetadata:
+    merged = MergedMetadata()
+    dependency_seen: set[str] = set()
+    source_origins: dict[str, Path] = {}
+    index_positions: dict[tuple[str, str], int] = {}
+    index_origins: dict[tuple[str, str], Path] = {}
+    default_index: tuple[dict[str, Any], Path] | None = None
+
+    for record in records:
+        for dependency in record.dependencies:
+            if dependency not in dependency_seen:
+                dependency_seen.add(dependency)
+                merged.dependencies.append(dependency)
+
+        if (
+            executed is not None
+            and record.path == executed
+            and record.requires_python is not None
+            and record.requires_python not in merged.requires_python
+        ):
+            merged.requires_python.append(record.requires_python)
+
+        for name, source in record.sources.items():
+            if name not in merged.sources:
+                merged.sources[name] = source
+                source_origins[name] = record.path
+            elif merged.sources[name] != source:
+                raise RunPep723Error(
+                    f"Conflicting source for '{name}' in '{source_origins[name]}' "
+                    f"and '{record.path}'."
+                )
+
+        for index in record.indexes:
+            name = index.get("name")
+            url = index.get("url")
+            if name is not None and not isinstance(name, str):
+                raise RunPep723Error(f"Index name in '{record.path}' must be a string.")
+            if not isinstance(url, str):
+                raise RunPep723Error(
+                    f"Index in '{record.path}' must contain a string URL."
+                )
+            identity = ("name", name) if name is not None else ("url", url)
+
+            if identity in index_positions:
+                existing = merged.indexes[index_positions[identity]]
+                if existing != index:
+                    raise RunPep723Error(
+                        f"Conflicting index '{name or url}' in "
+                        f"'{index_origins[identity]}' and '{record.path}'."
+                    )
+                continue
+
+            if index.get("default") is True:
+                if default_index is not None and default_index[0] != index:
+                    raise RunPep723Error(
+                        f"Multiple default indexes declared in '{default_index[1]}' "
+                        f"and '{record.path}'."
+                    )
+                default_index = (index, record.path)
+
+            index_positions[identity] = len(merged.indexes)
+            index_origins[identity] = record.path
+            merged.indexes.append(index)
+
+    return merged
+
+
+def write_project(path: Path, merged: MergedMetadata) -> None:
+    try:
+        import tomli_w
+    except ImportError as error:
+        # The shebang environment supplies this dependency.
+        raise RunPep723Error(
+            "The wrapper's tomli-w dependency is unavailable."
+        ) from error
+
+    project: dict[str, Any] = {
+        "name": "run-pep723-environment",
+        "version": "0",
+        "dependencies": merged.dependencies,
+    }
+    if merged.requires_python:
+        project["requires-python"] = ",".join(merged.requires_python)
+
+    uv: dict[str, Any] = {"package": False}
+    if merged.sources:
+        uv["sources"] = merged.sources
+    if merged.indexes:
+        uv["index"] = merged.indexes
+
+    data = {"project": project, "tool": {"uv": uv}}
+    with path.open("wb") as destination:
+        tomli_w.dump(data, destination)
+
+
+def uv_command(options: Options) -> list[str]:
+    command = ["uv", "run"]
+    if not options.verbose:
+        command.append("-q")
+    command.append("--isolated")
+    for package in options.with_packages:
+        command.extend(("--with", package))
+    return command
+
+
+def run_child(command: list[str], environment: dict[str, str]) -> int:
+    process = subprocess.Popen(command, env=environment)
+    previous_sigterm = signal.getsignal(signal.SIGTERM)
+
+    def forward_sigterm(signum: int, _frame: Any) -> None:
+        if process.poll() is None:
+            process.send_signal(signum)
+
+    signal.signal(signal.SIGTERM, forward_sigterm)
+    try:
+        try:
+            returncode = process.wait()
+        except KeyboardInterrupt:
+            if process.poll() is None:
+                process.send_signal(signal.SIGINT)
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait()
+            return 130
+    finally:
+        signal.signal(signal.SIGTERM, previous_sigterm)
+
+    return 128 - returncode if returncode < 0 else returncode
+
+
+def run_native_script(options: Options, environment: dict[str, str]) -> int:
+    command = uv_command(options) + ["--", options.command, *options.command_args]
+    if options.verbose:
+        print(f"Scanning is disabled.\nRunning: {shlex.join(command)}")
+    return run_child(command, environment)
+
+
+def dependency_paths() -> str:
+    paths: list[str] = []
+    seen: set[str] = set()
+    for entry in sys.path:
+        if not entry:
+            continue
+        path = Path(entry)
+        if not path.is_dir() or not (
+            {"site-packages", "dist-packages"} & set(path.parts)
+        ):
+            continue
+        resolved = str(path.resolve())
+        if resolved not in seen:
+            seen.add(resolved)
+            paths.append(resolved)
+    return os.pathsep.join(paths)
+
+
+def internal_launch(arguments: list[str]) -> int:
+    if not arguments:
+        print("Error: internal launcher received no command.", file=sys.stderr)
+        return 2
+
+    environment = os.environ.copy()
+    environment.pop(INTERNAL_ENV, None)
+    command_name = arguments[0]
+    command_path = Path(command_name)
+    is_python_command = PYTHON_COMMAND_RE.fullmatch(command_path.name) is not None
+
+    if command_path.suffix == ".py" and command_path.is_file():
+        command = [sys.executable, command_name, *arguments[1:]]
+        environment.pop("PYTHONPATH", None)
+    else:
+        command = arguments
+        if is_python_command:
+            environment.pop("PYTHONPATH", None)
+        else:
+            paths = dependency_paths()
+            if paths:
+                environment["PYTHONPATH"] = paths
+            else:
+                environment.pop("PYTHONPATH", None)
+
+    try:
+        os.execvpe(command[0], command, environment)
+    except FileNotFoundError:
+        print(f"Error: command '{command[0]}' was not found.", file=sys.stderr)
+        return 127
+    except PermissionError:
+        print(f"Error: command '{command[0]}' is not executable.", file=sys.stderr)
+        return 126
+
+
+def run_merged(options: Options, environment: dict[str, str]) -> int:
+    candidates, executed = discover_candidates(options)
+    records = [
+        record
+        for candidate in candidates
+        if (record := parse_script_metadata(candidate)) is not None
+    ]
+
+    if options.verbose:
+        if records:
+            print("Found Python scripts with PEP 723 metadata:")
+            for record in records:
+                print(f"  - {record.display_path}")
+        else:
+            print("No Python scripts with PEP 723 metadata found.")
+
+    for record in records:
+        if record.unsupported_uv_keys:
+            keys = ", ".join(record.unsupported_uv_keys)
+            print(
+                f"Warning: Ignoring unsupported tool.uv keys in "
+                f"'{record.display_path}': {keys}",
+                file=sys.stderr,
+            )
+
+    merged = merge_metadata(records, executed)
+    with tempfile.TemporaryDirectory(prefix="run_pep723-") as temporary:
+        project_path = Path(temporary, "pyproject.toml")
+        write_project(project_path, merged)
+
+        command = uv_command(options)
+        command.extend(
+            (
+                "--project",
+                temporary,
+                "--",
+                "python",
+                str(Path(__file__).resolve()),
+                INTERNAL_FLAG,
+                options.command,
+                *options.command_args,
+            )
+        )
+        if options.verbose:
+            print(f"Running: {shlex.join(command)}")
+
+        child_environment = environment.copy()
+        child_environment[INTERNAL_ENV] = "1"
+        return run_child(command, child_environment)
+
+
+def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if (
+        os.environ.get(INTERNAL_ENV) == "1"
+        and arguments
+        and arguments[0] == INTERNAL_FLAG
+    ):
+        return internal_launch(arguments[1:])
+
+    try:
+        options = parse_options(arguments)
+        environment = os.environ.copy()
+        environment.pop("PYTHONPATH", None)
+
+        direct = canonical_file(Path(options.command))
+        if options.no_scan and direct is not None and direct.suffix == ".py":
+            return run_native_script(options, environment)
+        if options.no_scan:
+            if options.verbose:
+                print("Scanning is disabled.")
+            options = Options(
+                with_packages=options.with_packages,
+                scan_paths=[],
+                recursive=False,
+                no_scan=True,
+                verbose=options.verbose,
+                command=options.command,
+                command_args=options.command_args,
+            )
+            command = uv_command(options) + [
+                "--",
+                "python",
+                str(Path(__file__).resolve()),
+                INTERNAL_FLAG,
+                options.command,
+                *options.command_args,
+            ]
+            if options.verbose:
+                print(f"Running: {shlex.join(command)}")
+            environment[INTERNAL_ENV] = "1"
+            return run_child(command, environment)
+        return run_merged(options, environment)
+    except RunPep723Error as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

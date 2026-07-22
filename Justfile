@@ -1,23 +1,20 @@
 default: test lint typecheck
 
-# Run the pytest test suite
+# Run the pytest suite under the wrapper's minimum Python version
 test:
-    ./run_pep723 --with pytest pytest test_run_pep723.py
+    uv run --isolated --python ">=3.11" --with-requirements test_run_pep723.py pytest test_run_pep723.py
 
-# Lint the run_pep723 bash script
+# Lint and verify formatting for the Python implementation and tests
 lint:
-    shellcheck ./run_pep723
+    uv run --isolated --with ruff ruff check run_pep723 test_run_pep723.py
+    uv run --isolated --with ruff ruff format --check run_pep723 test_run_pep723.py
 
-# Verify Python type safety in the test suite
+# Verify Python type safety
 typecheck:
-    uv venv --quiet .tmp_venv
-    uv pip install --quiet --python .tmp_venv pytest
-    ty check --python .tmp_venv test_run_pep723.py
-    rm -rf .tmp_venv
+    ./run_pep723 --with ty ty check run_pep723 test_run_pep723.py
 
-# Clean up temporary directories and cache files
+# Clean local test and tool caches
 clean:
-    rm -rf .pytest_cache .tmp_venv .mypy_cache .ruff_cache
+    rm -rf .pytest_cache .mypy_cache .ruff_cache .tmp_venv
     find . -type d -name "__pycache__" -exec rm -rf {} +
     find . -type f -name "*.py[cod]" -delete
-
