@@ -2,7 +2,6 @@
 # requires-python = ">=3.11"
 # dependencies = [
 #   "pytest>=8,<10",
-#   "tomli-w>=1,<2",
 # ]
 # ///
 from __future__ import annotations
@@ -415,7 +414,7 @@ def test_standalone_copy_needs_no_sibling_files(tmp_path: Path) -> None:
     assert list(work_directory.iterdir()) == []
 
 
-def test_uv_missing_from_path() -> None:
+def test_help_does_not_require_uv_on_path() -> None:
     uv_path = shutil.which("uv")
     assert uv_path is not None
     uv_directory = str(Path(uv_path).parent.resolve())
@@ -427,8 +426,46 @@ def test_uv_missing_from_path() -> None:
     environment = os.environ.copy()
     environment["PATH"] = os.pathsep.join(paths)
     result = run_wrapper(["--help"], env=environment)
-    assert result.returncode != 0
-    assert "uv" in result.stderr.lower()
+    assert result.returncode == 0
+    assert "Usage:" in result.stdout
+
+
+def test_executable_has_no_inline_dependencies() -> None:
+    lines = SCRIPT_PATH.read_text().splitlines()
+    assert lines[0] == "#!/usr/bin/env python3"
+    assert "# /// script" not in lines[:10]
+
+
+def test_temporary_project_uses_builtin_toml_writer(
+    tmp_path: Path, implementation: ModuleType
+) -> None:
+    import tomllib
+
+    merged = implementation.MergedMetadata(
+        dependencies=['demo[extra]>=1; python_version < "3.14"'],
+        requires_python=[">=3.11"],
+        sources={
+            "demo.package": {
+                "path": "/tmp/path with spaces/demo.whl",
+                "editable": True,
+            }
+        },
+        indexes=[
+            {
+                "name": "private",
+                "url": "https://example.test/simple",
+                "explicit": True,
+            }
+        ],
+    )
+    project = tmp_path / "pyproject.toml"
+    implementation.write_project(project, merged)
+
+    parsed = tomllib.loads(project.read_text())
+    assert parsed["project"]["dependencies"] == merged.dependencies
+    assert parsed["project"]["requires-python"] == ">=3.11"
+    assert parsed["tool"]["uv"]["sources"] == merged.sources
+    assert parsed["tool"]["uv"]["index"] == merged.indexes
 
 
 def test_python_script_operand_parser(implementation: ModuleType) -> None:

@@ -6,13 +6,13 @@ The executable is a standalone, extensionless Python script. It does not create 
 
 ## Installation
 
-Install [`uv`](https://docs.astral.sh/uv/getting-started/installation/), then copy the executable to a directory on `PATH`:
+Install Python 3.11+ and [`uv`](https://docs.astral.sh/uv/getting-started/installation/), then copy the executable to a directory on `PATH`:
 
 ```bash
 install -m 755 run_pep723 ~/.local/bin/run_pep723
 ```
 
-The executable uses `#!/usr/bin/env -S`, as supported by current macOS and GNU/Linux environments. Its own Python 3.11+ runtime and small `tomli-w` dependency are managed by uv and may be downloaded on first use.
+The executable runs directly with `python3` and has no Python package dependencies of its own. It invokes `uv` only to create and run the requested isolated environment.
 
 ## Features
 

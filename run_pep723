@@ -1,8 +1,4 @@
-#!/usr/bin/env -S uv run -q --script
-# /// script
-# requires-python = ">=3.11"
-# dependencies = ["tomli-w>=1,<2"]
-# ///
+#!/usr/bin/env python3
 """Run tools or Python scripts in a merged, temporary PEP 723 environment."""
 
 from __future__ import annotations
@@ -16,6 +12,7 @@ import sys
 import tempfile
 import tokenize
 from dataclasses import dataclass, field
+from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
@@ -488,15 +485,53 @@ def merge_metadata(
     return merged
 
 
-def write_project(path: Path, merged: MergedMetadata) -> None:
-    try:
-        import tomli_w
-    except ImportError as error:
-        # The shebang environment supplies this dependency.
-        raise RunPep723Error(
-            "The wrapper's tomli-w dependency is unavailable."
-        ) from error
+def toml_string(value: str) -> str:
+    escaped: list[str] = []
+    short_escapes = {
+        "\b": "\\b",
+        "\t": "\\t",
+        "\n": "\\n",
+        "\f": "\\f",
+        "\r": "\\r",
+        '"': '\\"',
+        "\\": "\\\\",
+    }
+    for character in value:
+        if character in short_escapes:
+            escaped.append(short_escapes[character])
+        elif ord(character) < 0x20 or ord(character) == 0x7F:
+            escaped.append(f"\\u{ord(character):04X}")
+        else:
+            escaped.append(character)
+    return f'"{"".join(escaped)}"'
 
+
+def toml_value(value: Any) -> str:
+    if isinstance(value, str):
+        return toml_string(value)
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        return repr(value)
+    if isinstance(value, (datetime, date, time)):
+        return value.isoformat()
+    if isinstance(value, list):
+        return f"[{', '.join(toml_value(item) for item in value)}]"
+    if isinstance(value, dict):
+        if not all(isinstance(key, str) for key in value):
+            raise RunPep723Error("TOML table keys must be strings.")
+        entries = (
+            f"{toml_string(key)} = {toml_value(item)}" for key, item in value.items()
+        )
+        return f"{{ {', '.join(entries)} }}"
+    raise RunPep723Error(
+        f"Cannot write value of type {type(value).__name__!r} to temporary TOML."
+    )
+
+
+def write_project(path: Path, merged: MergedMetadata) -> None:
     project: dict[str, Any] = {
         "name": "run-pep723-environment",
         "version": "0",
@@ -511,9 +546,11 @@ def write_project(path: Path, merged: MergedMetadata) -> None:
     if merged.indexes:
         uv["index"] = merged.indexes
 
-    data = {"project": project, "tool": {"uv": uv}}
-    with path.open("wb") as destination:
-        tomli_w.dump(data, destination)
+    lines = ["[project]"]
+    lines.extend(f"{key} = {toml_value(value)}" for key, value in project.items())
+    lines.extend(("", "[tool.uv]"))
+    lines.extend(f"{key} = {toml_value(value)}" for key, value in uv.items())
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
 def uv_command(options: Options) -> list[str]:
