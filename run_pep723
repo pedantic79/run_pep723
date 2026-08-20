@@ -17,7 +17,6 @@ from pathlib import Path
 from typing import Any, NoReturn
 from urllib.parse import urlsplit
 
-
 IGNORED_DIRECTORIES = {
     ".git",
     ".venv",

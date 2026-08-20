@@ -19,7 +19,6 @@ from typing import Any
 
 import pytest
 
-
 SCRIPT_PATH = Path(__file__).parent / "run_pep723"
 
 
@@ -108,6 +107,13 @@ def metadata_script(
     lines.append("# ///")
     if body:
         lines.append(body.rstrip("\n"))
+    return "\n".join(lines) + "\n"
+
+
+def raw_metadata_script(metadata: str) -> str:
+    lines = ["# /// script"]
+    lines.extend(f"# {line}" if line else "#" for line in metadata.splitlines())
+    lines.append("# ///")
     return "\n".join(lines) + "\n"
 
 
@@ -592,3 +598,294 @@ def test_malformed_and_duplicate_blocks_fail(
     )
     with pytest.raises(implementation.RunPep723Error, match="Multiple"):
         implementation.extract_script_block(duplicate)
+
+
+def test_parse_options_supports_all_wrapper_flags(implementation: ModuleType) -> None:
+    options = implementation.parse_options(
+        [
+            "--with-verbose-uv",
+            "--with",
+            "first",
+            "--with",
+            "second",
+            "--recursive",
+            "--scan",
+            "metadata.py",
+            "--no-scan",
+            "tool",
+            "argument",
+        ]
+    )
+
+    assert options.with_packages == ["first", "second"]
+    assert options.scan_paths == ["metadata.py"]
+    assert options.recursive is True
+    assert options.no_scan is True
+    assert options.verbose is True
+    assert options.command == "tool"
+    assert options.command_args == ["argument"]
+
+
+@pytest.mark.parametrize(
+    ("arguments", "message"),
+    [
+        (["--with"], "--with option requires an argument"),
+        (["--scan"], "--scan option requires an argument"),
+    ],
+)
+def test_parse_options_rejects_missing_option_values(
+    arguments: list[str], message: str, implementation: ModuleType
+) -> None:
+    with pytest.raises(implementation.RunPep723Error, match=message):
+        implementation.parse_options(arguments)
+
+
+def test_missing_scan_path_warns_and_continues(tmp_path: Path) -> None:
+    result = run_wrapper(
+        ["--scan", "missing", "python", "-c", "print('continued')"],
+        cwd=tmp_path,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "continued"
+    assert "Scan path 'missing' does not exist" in result.stderr
+
+
+def test_nested_and_non_comment_metadata_lines_fail(
+    tmp_path: Path, implementation: ModuleType
+) -> None:
+    nested = tmp_path / "nested.py"
+    nested.write_text("# /// script\n# dependencies = []\n# /// script\n# ///\n")
+    with pytest.raises(implementation.RunPep723Error, match="Nested"):
+        implementation.extract_script_block(nested)
+
+    uncommented = tmp_path / "uncommented.py"
+    uncommented.write_text("# /// script\ndependencies = []\n# ///\n")
+    with pytest.raises(implementation.RunPep723Error, match="not a comment"):
+        implementation.extract_script_block(uncommented)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "message"),
+    [
+        ("dependencies = [", "Invalid PEP 723 metadata"),
+        ("", "string-list 'dependencies'"),
+        ("dependencies = []\nrequires-python = 3", "must be a string"),
+        ("dependencies = []\ntool = 1", "'tool' metadata"),
+        ("dependencies = []\n[tool]\nuv = 1", "'tool.uv' metadata"),
+        ("dependencies = []\n[tool.uv]\nsources = []", "'tool.uv.sources'"),
+        ("dependencies = []\n[tool.uv]\nindex = {}", "'tool.uv.index'"),
+    ],
+)
+def test_metadata_parser_rejects_invalid_shapes(
+    tmp_path: Path,
+    implementation: ModuleType,
+    metadata: str,
+    message: str,
+) -> None:
+    script = tmp_path / "invalid.py"
+    script.write_text(raw_metadata_script(metadata))
+    candidate = implementation.Candidate(script, str(script))
+
+    with pytest.raises(implementation.RunPep723Error, match=message):
+        implementation.parse_script_metadata(candidate)
+
+
+def test_merge_validates_indexes_and_deduplicates_identical_ones(
+    tmp_path: Path, implementation: ModuleType
+) -> None:
+    first = (tmp_path / "first.py").resolve()
+    second = (tmp_path / "second.py").resolve()
+
+    invalid_name = make_record(
+        implementation,
+        first,
+        indexes=[{"name": 1, "url": "https://example.test/simple"}],
+    )
+    with pytest.raises(implementation.RunPep723Error, match="Index name"):
+        implementation.merge_metadata([invalid_name], None)
+
+    missing_url = make_record(
+        implementation,
+        first,
+        indexes=[{"name": "private"}],
+    )
+    with pytest.raises(implementation.RunPep723Error, match="string URL"):
+        implementation.merge_metadata([missing_url], None)
+
+    first_default = {"name": "first", "url": "https://one.test", "default": True}
+    second_default = {"name": "second", "url": "https://two.test", "default": True}
+    default_records = [
+        make_record(implementation, first, indexes=[first_default]),
+        make_record(implementation, second, indexes=[second_default]),
+    ]
+    with pytest.raises(implementation.RunPep723Error, match="Multiple default"):
+        implementation.merge_metadata(default_records, None)
+
+    shared_index = {"url": "https://shared.test/simple"}
+    duplicate_records = [
+        make_record(implementation, first, indexes=[shared_index]),
+        make_record(implementation, second, indexes=[shared_index.copy()]),
+    ]
+    merged = implementation.merge_metadata(duplicate_records, None)
+    assert merged.indexes == [shared_index]
+
+
+def test_toml_writer_handles_scalars_and_rejects_unsupported_values(
+    implementation: ModuleType,
+) -> None:
+    assert implementation.toml_string("control:\x01") == '"control:\\u0001"'
+    assert implementation.toml_value(3) == "3"
+    assert implementation.toml_value(1.5) == "1.5"
+    assert implementation.toml_value(implementation.date(2026, 8, 19)) == "2026-08-19"
+
+    with pytest.raises(implementation.RunPep723Error, match="keys must be strings"):
+        implementation.toml_value({1: "value"})
+    with pytest.raises(implementation.RunPep723Error, match="Cannot write value"):
+        implementation.toml_value(object())
+
+
+def test_dependency_paths_filters_and_deduplicates_entries(
+    tmp_path: Path, implementation: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ordinary = tmp_path / "ordinary"
+    site_packages = tmp_path / "lib" / "site-packages"
+    dist_packages = tmp_path / "lib" / "dist-packages"
+    ordinary.mkdir()
+    site_packages.mkdir(parents=True)
+    dist_packages.mkdir()
+    monkeypatch.setattr(
+        implementation.sys,
+        "path",
+        ["", str(ordinary), str(site_packages), str(site_packages), str(dist_packages)],
+    )
+
+    assert implementation.dependency_paths().split(os.pathsep) == [
+        str(site_packages.resolve()),
+        str(dist_packages.resolve()),
+    ]
+
+
+def test_internal_launcher_reports_missing_command(
+    implementation: ModuleType, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert implementation.internal_launch([]) == 2
+    assert "received no command" in capsys.readouterr().err
+
+
+def test_internal_launcher_handles_script_and_python_failures(
+    tmp_path: Path,
+    implementation: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    script = tmp_path / "script.py"
+    script.write_text("pass\n")
+    monkeypatch.setenv("PYTHONPATH", "/inherited")
+    monkeypatch.setenv(implementation.INTERNAL_ENV, "1")
+    calls: list[tuple[str, list[str], dict[str, str]]] = []
+
+    def permission_denied(
+        command: str, arguments: list[str], environment: dict[str, str]
+    ) -> Any:
+        calls.append((command, arguments, environment))
+        raise PermissionError
+
+    monkeypatch.setattr(implementation.os, "execvpe", permission_denied)
+    assert implementation.internal_launch([str(script), "argument"]) == 126
+    command, arguments, environment = calls.pop()
+    assert command == implementation.sys.executable
+    assert arguments == [implementation.sys.executable, str(script), "argument"]
+    assert "PYTHONPATH" not in environment
+    assert implementation.INTERNAL_ENV not in environment
+    assert "not executable" in capsys.readouterr().err
+
+    def not_found(
+        command: str, arguments: list[str], environment: dict[str, str]
+    ) -> Any:
+        calls.append((command, arguments, environment))
+        raise FileNotFoundError
+
+    monkeypatch.setattr(implementation.os, "execvpe", not_found)
+    assert implementation.internal_launch(["python", "-c", "pass"]) == 127
+    command, arguments, environment = calls.pop()
+    assert command == "python"
+    assert arguments == ["python", "-c", "pass"]
+    assert "PYTHONPATH" not in environment
+    assert "not found" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(("paths", "expected"), [("/deps", "/deps"), ("", None)])
+def test_internal_launcher_configures_non_python_dependency_paths(
+    implementation: ModuleType,
+    monkeypatch: pytest.MonkeyPatch,
+    paths: str,
+    expected: str | None,
+) -> None:
+    class ExecAttempt(Exception):
+        pass
+
+    captured_environment: dict[str, str] = {}
+
+    def stop_exec(
+        _command: str, _arguments: list[str], environment: dict[str, str]
+    ) -> Any:
+        captured_environment.update(environment)
+        raise ExecAttempt
+
+    monkeypatch.setenv("PYTHONPATH", "/inherited")
+    monkeypatch.setattr(implementation, "dependency_paths", lambda: paths)
+    monkeypatch.setattr(implementation.os, "execvpe", stop_exec)
+
+    with pytest.raises(ExecAttempt):
+        implementation.internal_launch(["tool"])
+
+    assert captured_environment.get("PYTHONPATH") == expected
+
+
+def test_main_dispatches_internal_launcher(
+    implementation: ModuleType, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(implementation.INTERNAL_ENV, "1")
+    monkeypatch.setattr(
+        implementation, "internal_launch", lambda arguments: 40 + len(arguments)
+    )
+
+    assert implementation.main([implementation.INTERNAL_FLAG, "tool", "arg"]) == 42
+
+
+def test_verbose_execution_modes(tmp_path: Path) -> None:
+    script = tmp_path / "verbose.py"
+    script.write_text(metadata_script(body="print('verbose script')"))
+
+    native = run_wrapper(["--with-verbose-uv", "--no-scan", str(script)], cwd=tmp_path)
+    assert native.returncode == 0, native.stderr
+    assert "Scanning is disabled." in native.stdout
+    assert "Running:" in native.stdout
+    assert "verbose script" in native.stdout
+
+    no_scan = run_wrapper(
+        [
+            "--with-verbose-uv",
+            "--no-scan",
+            "python",
+            "-c",
+            "print('verbose command')",
+        ],
+        cwd=tmp_path,
+    )
+    assert no_scan.returncode == 0, no_scan.stderr
+    assert "Scanning is disabled." in no_scan.stdout
+    assert "Running:" in no_scan.stdout
+    assert "verbose command" in no_scan.stdout
+
+    merged = run_wrapper(["--with-verbose-uv", str(script)], cwd=tmp_path)
+    assert merged.returncode == 0, merged.stderr
+    assert "Found Python scripts with PEP 723 metadata:" in merged.stdout
+    assert "Running:" in merged.stdout
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    no_metadata = run_wrapper(["--with-verbose-uv", "python", "-c", "pass"], cwd=empty)
+    assert no_metadata.returncode == 0, no_metadata.stderr
+    assert "No Python scripts with PEP 723 metadata found." in no_metadata.stdout
